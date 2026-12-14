@@ -175,6 +175,16 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
     for assignment in [&direct, &group, &membership, &scoped, &wildcard] {
         update(&state, &admin.0, assignment, true).await?;
     }
+    let view = read_policy(State(state.clone()), CurrentUser(admin.0.clone()))
+        .await?
+        .0;
+    assert_eq!(view.roles, ["reader"]);
+    assert_eq!(view.groups, ["staff"]);
+    assert_eq!(view.grants.len(), 5);
+    assert!(matches!(
+        read_policy(State(state.clone()), CurrentUser(member.clone())).await,
+        Err(AppError::Forbidden)
+    ));
     let mut transition = Platform::new();
     transition.provide(Arc::new(Storage::Postgres(pool)));
     RbacPlugin::Hybrid.provide_ports(&mut transition).await?;
@@ -234,6 +244,15 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
         Err(AppError::Forbidden)
     ));
     update(&state, &admin.0, &membership, false).await?;
+    let view = read_policy(State(state.clone()), CurrentUser(admin.0.clone()))
+        .await?
+        .0;
+    assert!(
+        !view
+            .grants
+            .iter()
+            .any(|g| matches!(g, Grant::Membership { .. } | Grant::UserRole { .. }))
+    );
     assert_eq!(
         allowed_scopes(&state, &member, "queries.execute").await?,
         Some(HashSet::new())

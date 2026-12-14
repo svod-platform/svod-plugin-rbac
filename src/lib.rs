@@ -4,16 +4,16 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{post, put},
+    routing::{get, post, put},
 };
 use diesel::{
     QueryResult, QueryableByName,
     result::{DatabaseErrorKind, Error},
     sql_query,
-    sql_types::{Bool, Text},
+    sql_types::{Array, Bool, Record, Text},
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use svod_kernel::{
     AppState,
     authz::{RoleDef, RoleModel, caps},
@@ -153,6 +153,7 @@ impl Plugin for RbacPlugin {
             return Router::new();
         }
         Router::new()
+            .route("/rbac/policy", get(read_policy))
             .route("/rbac/roles/{role}", put(create_role))
             .route("/rbac/groups/{group}", put(create_group))
             .route("/rbac/grants", post(grant))
@@ -166,8 +167,8 @@ impl Plugin for RbacPlugin {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(create_role, create_group, grant, revoke),
-    components(schemas(Grant))
+    paths(read_policy, create_role, create_group, grant, revoke),
+    components(schemas(Grant, PolicyView))
 )]
 struct Api;
 
@@ -361,7 +362,7 @@ async fn create_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Grant {
     Permission {
@@ -381,6 +382,75 @@ enum Grant {
         uid: String,
         group: String,
     },
+}
+
+#[derive(Serialize, ToSchema)]
+struct PolicyView {
+    roles: Vec<String>,
+    groups: Vec<String>,
+    grants: Vec<Grant>,
+}
+
+#[utoipa::path(get, path = "/api/v1/rbac/policy", tag = "RBAC",
+    responses((status = 200, body = PolicyView), (status = 401), (status = 403)))]
+async fn read_policy(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<PolicyView>> {
+    admin(&user)?;
+    #[derive(QueryableByName)]
+    struct PolicyRow {
+        #[diesel(sql_type = Array<Text>)]
+        roles: Vec<String>,
+        #[diesel(sql_type = Array<Text>)]
+        groups: Vec<String>,
+        #[diesel(sql_type = Array<Record<(Text, Text, Text)>>)]
+        permissions: Vec<(String, String, String)>,
+        #[diesel(sql_type = Array<Record<(Text, Text)>>)]
+        memberships: Vec<(String, String)>,
+        #[diesel(sql_type = Array<Record<(Text, Text)>>)]
+        users: Vec<(String, String)>,
+        #[diesel(sql_type = Array<Record<(Text, Text)>>)]
+        group_roles: Vec<(String, String)>,
+    }
+    let mut conn = policy(&state)?.pool()?.get().await.map_err(internal)?;
+    let row = sql_query(
+        "SELECT ARRAY(SELECT name FROM asoc_rbac_roles ORDER BY name) AS roles,
+                ARRAY(SELECT name FROM asoc_rbac_groups ORDER BY name) AS groups,
+                ARRAY(SELECT ROW(role_name,action,scope) FROM asoc_rbac_permissions ORDER BY role_name,action,scope) AS permissions,
+                ARRAY(SELECT ROW(uid,group_name) FROM asoc_rbac_memberships ORDER BY uid,group_name) AS memberships,
+                ARRAY(SELECT ROW(uid,role_name) FROM asoc_rbac_user_roles ORDER BY uid,role_name) AS users,
+                ARRAY(SELECT ROW(group_name,role_name) FROM asoc_rbac_group_roles ORDER BY group_name,role_name) AS group_roles",
+    ).get_result::<PolicyRow>(&mut conn).await.map_err(internal)?;
+    let grants = row
+        .permissions
+        .into_iter()
+        .map(|(role, action, scope)| Grant::Permission {
+            role,
+            action,
+            scope,
+        })
+        .chain(
+            row.memberships
+                .into_iter()
+                .map(|(uid, group)| Grant::Membership { uid, group }),
+        )
+        .chain(
+            row.users
+                .into_iter()
+                .map(|(uid, role)| Grant::UserRole { uid, role }),
+        )
+        .chain(
+            row.group_roles
+                .into_iter()
+                .map(|(group, role)| Grant::GroupRole { group, role }),
+        )
+        .collect();
+    Ok(Json(PolicyView {
+        roles: row.roles,
+        groups: row.groups,
+        grants,
+    }))
 }
 
 impl Grant {
