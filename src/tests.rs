@@ -14,6 +14,88 @@ fn actor(uid: &str, role: &str) -> AuthUser {
     }
 }
 
+fn project_actor(uid: &str, role: &str) -> AuthUser {
+    let mut user = actor(uid, role);
+    let mut model = role_model();
+    model.roles[0].id = "visitor";
+    model.anonymous = "visitor";
+    model.roles[1].id = "reviewer";
+    model.default = "reviewer";
+    model.roles[1].caps = &["queries.execute"];
+    model.roles[2].id = "operator";
+    user.model = Some(Arc::new(model));
+    user
+}
+
+#[tokio::test]
+async fn product_roles_need_no_storage_and_do_not_publish_grants() -> anyhow::Result<()> {
+    let plugin = "roles".parse::<RbacPlugin>()?;
+    let mut platform = Platform::new();
+    plugin.provide_ports(&mut platform).await?;
+    assert!(!plugin.manifest().requires.contains(&Storage::NAME));
+    assert!(plugin.migrations().is_empty());
+    assert!(plugin.openapi().is_none());
+    let state = Arc::new(platform);
+    let reviewer = project_actor("alice", "reviewer");
+    authorize(&state, &reviewer, "queries.execute", "demo").await?;
+    assert_eq!(
+        allowed_scopes(&state, &reviewer, "queries.execute").await?,
+        None
+    );
+    assert_eq!(
+        allowed_scopes(&state, &reviewer, "plugin.ui").await?,
+        Some(HashSet::new())
+    );
+    assert!(matches!(
+        authorize(&state, &reviewer, "plugin.ui", "demo").await,
+        Err(AppError::Forbidden)
+    ));
+    for role in ["visitor", "unknown", "admin"] {
+        assert!(
+            authorize(
+                &state,
+                &project_actor("bob", role),
+                "queries.execute",
+                "demo"
+            )
+            .await
+            .is_err()
+        );
+    }
+    let operator = project_actor("op", "operator");
+    authorize(&state, &operator, "plugin.ui", "demo").await?;
+    assert!(matches!(
+        create_role(State(state), CurrentUser(operator), Path("reader".into())).await,
+        Err(AppError::Forbidden)
+    ));
+    Ok(())
+}
+
+#[test]
+fn product_names_are_reserved_only_for_new_assignments() {
+    let operator = project_actor("op", "operator");
+    for name in ["visitor", "reviewer", "operator"] {
+        let assignment = Grant::UserRole {
+            uid: "alice".into(),
+            role: name.into(),
+        };
+        assert!(assignment.validate(operator.model.as_deref()).is_err());
+        assert!(assignment.validate(None).is_ok());
+    }
+    assert!(role_key("member", operator.model.as_deref()).is_ok());
+}
+
+#[tokio::test]
+async fn scoped_modes_never_fall_back_when_storage_is_missing() -> anyhow::Result<()> {
+    assert_eq!(RbacPlugin, "scoped".parse::<RbacPlugin>()?);
+    assert!("".parse::<RbacPlugin>().is_err());
+    assert!("scope".parse::<RbacPlugin>().is_err());
+    for mode in [RbacPlugin, "hybrid".parse()?] {
+        assert!(mode.provide_ports(&mut Platform::new()).await.is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn anonymous_is_denied_before_policy_lookup_but_admin_is_allowed() {
     let state = Arc::new(Platform::new());
@@ -50,7 +132,7 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
         .await?;
     }
     let mut platform = Platform::new();
-    platform.provide(Arc::new(Storage::Postgres(pool)));
+    platform.provide(Arc::new(Storage::Postgres(pool.clone())));
     RbacPlugin.provide_ports(&mut platform).await?;
     let state = Arc::new(platform);
     let admin = CurrentUser(actor("operator", "admin"));
@@ -93,6 +175,32 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
     for assignment in [&direct, &group, &membership, &scoped, &wildcard] {
         update(&state, &admin.0, assignment, true).await?;
     }
+    let mut transition = Platform::new();
+    transition.provide(Arc::new(Storage::Postgres(pool)));
+    RbacPlugin::Hybrid.provide_ports(&mut transition).await?;
+    let transition = Arc::new(transition);
+    let existing = project_actor("bob", "reviewer");
+    authorize(&transition, &existing, "queries.execute", "other").await?;
+    assert!(matches!(
+        authorize(&state, &existing, "queries.execute", "other").await,
+        Err(AppError::Forbidden)
+    ));
+    authorize(&transition, &member, "queries.execute", "demo").await?;
+    assert_eq!(
+        allowed_scopes(&transition, &member, "queries.execute").await?,
+        Some(HashSet::from(["demo".into()]))
+    );
+    assert_eq!(allowed_scopes(&state, &member, "plugin.ui").await?, None);
+    assert!(matches!(
+        authorize(&transition, &member, "queries.execute", "other").await,
+        Err(AppError::Forbidden)
+    ));
+    let mut rollback = Platform::new();
+    RbacPlugin::Roles.provide_ports(&mut rollback).await?;
+    assert!(matches!(
+        authorize(&Arc::new(rollback), &member, "queries.execute", "demo").await,
+        Err(AppError::Forbidden)
+    ));
     for scope in ["different", "*"] {
         assert!(matches!(
             authorize(&state, &member, "queries.execute", scope).await,
@@ -126,6 +234,14 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
         Err(AppError::Forbidden)
     ));
     update(&state, &admin.0, &membership, false).await?;
+    assert_eq!(
+        allowed_scopes(&state, &member, "queries.execute").await?,
+        Some(HashSet::new())
+    );
+    assert!(matches!(
+        authorize(&transition, &member, "queries.execute", "demo").await,
+        Err(AppError::Forbidden)
+    ));
     assert!(matches!(
         authorize(&state, &member, "queries.execute", "demo").await,
         Err(AppError::Forbidden)

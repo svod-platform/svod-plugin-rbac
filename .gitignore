@@ -1,1 +1,3 @@
 /target
+/compat/v0.3/target
+/compat/v0.3/Cargo.lock
