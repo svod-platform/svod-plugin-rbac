@@ -9,6 +9,19 @@ use svod_kernel::domain::access::Role;
 
 use super::*;
 
+fn register_actions(platform: &mut Platform) -> anyhow::Result<()> {
+    use svod_kernel::plugin::Permission;
+    let actions = [
+        Permission::new("queries.execute", "Run a query"),
+        Permission::new("plugin.ui", "Open a UI"),
+    ];
+    platform.provide(Arc::new(StaticPermissions::new([(
+        "examples",
+        actions.as_slice(),
+    )])?));
+    Ok(())
+}
+
 fn actor(uid: &str, role: &str) -> AuthUser {
     AuthUser {
         uid: uid.into(),
@@ -116,6 +129,7 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
     let pool = test_pool().await?;
     let mut platform = Platform::new();
     platform.provide(Arc::new(Storage::Postgres(pool)));
+    register_actions(&mut platform)?;
     RbacPlugin::core().provide_ports(&mut platform).await?;
     let state = Arc::new(platform);
     let admin = CurrentUser(project_actor("op", "operator"));
@@ -158,6 +172,28 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
     for assignment in [&direct, &group, &membership, &scoped, &wildcard] {
         update(&state, &admin.0, assignment, true).await?;
     }
+    for action in [caps::ADMIN, "queries.typo", "integrations.other.view"] {
+        let invalid = Grant::Permission {
+            role: "reader".into(),
+            action: action.into(),
+            scope: "demo".into(),
+        };
+        assert!(matches!(
+            update(&state, &admin.0, &invalid, true).await,
+            Err(AppError::BadRequest(_))
+        ));
+        update(&state, &admin.0, &invalid, false).await?;
+        assert!(matches!(
+            authorize(&state, &admin.0, action, "demo").await,
+            Err(AppError::Forbidden)
+        ));
+    }
+    let required = ["queries.execute".to_string(), "plugin.ui".to_string()];
+    authorize_all(&state, &member, "demo", &required).await?;
+    assert!(matches!(
+        authorize_all(&state, &member, "other", &required).await,
+        Err(AppError::Forbidden)
+    ));
     let view = read_policy(State(state.clone()), CurrentUser(admin.0.clone()))
         .await?
         .0;
@@ -215,6 +251,10 @@ async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyho
             .is_ok()
     );
     update(&state, &admin.0, &wildcard, false).await?;
+    assert!(matches!(
+        authorize_all(&state, &member, "demo", &required).await,
+        Err(AppError::Forbidden)
+    ));
     assert!(matches!(
         authorize(&state, &member, "plugin.ui", "demo").await,
         Err(AppError::Forbidden)
@@ -325,6 +365,7 @@ async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> a
     }
     let mut platform = Platform::new();
     platform.provide(Arc::new(Storage::Postgres(pool.clone())));
+    register_actions(&mut platform)?;
     RbacPlugin::core().provide_ports(&mut platform).await?;
     directory.provide_ports(&mut platform).await?;
     clearance_guard()?.provide_ports(&mut platform).await?;
@@ -367,7 +408,6 @@ async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> a
         ("queries.execute", "demo"),
         ("queries.execute", "restricted"),
         ("plugin.ui", "*"),
-        (caps::ADMIN, "*"),
     ] {
         update(
             &state,
@@ -392,7 +432,10 @@ async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> a
     )
     .await?;
 
+    let permissions = PermissionSet::load(&state, &alice).await?;
     for action in ["plugin.ui", "queries.execute"] {
+        assert!(permissions.allows(action, "demo"));
+        assert!(!permissions.allows(action, "restricted"));
         authorize(&state, &alice, action, "demo").await?;
         assert!(matches!(
             authorize(&state, &alice, action, "restricted").await,
@@ -426,6 +469,7 @@ async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> a
 
     let mut without_directory = Platform::new();
     without_directory.provide(Arc::new(Storage::Postgres(pool)));
+    register_actions(&mut without_directory)?;
     RbacPlugin::core()
         .provide_ports(&mut without_directory)
         .await?;
