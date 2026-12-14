@@ -21,55 +21,37 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     migrations::Migration,
     platform::{Platform, Port},
-    plugin::{Plugin, PluginManifest},
+    plugin::{Plugin, PluginDep, PluginManifest},
     session::{CurrentUser, Session},
     storage::{PgPool, Storage, internal},
 };
 use utoipa::{OpenApi, ToSchema};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RbacPlugin {
-    /// Только возможности из RoleModel продукта, без хранилища и API назначений.
-    Roles,
-    /// Возможности продукта или назначение на ресурс.
-    Hybrid,
-    /// Только назначения на ресурс. Администратор продукта сохраняет доступ.
-    Scoped,
-}
+mod directory;
+mod scope_policy;
 
-// До появления режимов продукты подключали модуль как Box::new(RbacPlugin).
-#[allow(non_upper_case_globals)]
-pub const RbacPlugin: RbacPlugin = RbacPlugin::Scoped;
+pub use directory::RbacDirectoryPlugin;
+pub use scope_policy::{ClearanceScopePolicy, ScopePolicy, ScopePolicyPlugin};
 
-impl std::str::FromStr for RbacPlugin {
-    type Err = anyhow::Error;
+pub struct RbacPlugin(());
 
-    fn from_str(value: &str) -> anyhow::Result<Self> {
-        match value.trim() {
-            "roles" => Ok(Self::Roles),
-            "hybrid" => Ok(Self::Hybrid),
-            "scoped" => Ok(Self::Scoped),
-            _ => anyhow::bail!("expected roles, hybrid or scoped"),
-        }
+impl RbacPlugin {
+    /// Проверки и управление назначениями на ресурсы без дополнительных расширений.
+    pub const fn core() -> Self {
+        Self(())
     }
 }
 
-enum Policy {
-    Roles,
-    Hybrid(PgPool),
-    Scoped(PgPool),
-}
-
-impl Policy {
-    fn pool(&self) -> ApiResult<&PgPool> {
-        match self {
-            Self::Roles => Err(AppError::Forbidden),
-            Self::Hybrid(pool) | Self::Scoped(pool) => Ok(pool),
-        }
-    }
+struct Policy {
+    pool: PgPool,
 }
 
 svod_kernel::port!(Policy, "RbacPolicy");
+
+const RBAC_DEP: PluginDep = PluginDep {
+    id: "rbac",
+    version: env!("CARGO_PKG_VERSION"),
+};
 
 const MIGRATIONS: &[Migration] = &[Migration::new(
     "0001_initial",
@@ -113,45 +95,29 @@ impl Plugin for RbacPlugin {
             id: "rbac",
             name: "Role-based access control",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.3, <0.5",
+            kernel: "0.4",
             deps: &[],
             default_enabled: true,
-            requires: match self {
-                Self::Roles => &[<dyn Session>::NAME, RoleModel::NAME],
-                _ => &[Storage::NAME, <dyn Session>::NAME, RoleModel::NAME],
-            },
+            requires: &[Storage::NAME, <dyn Session>::NAME, RoleModel::NAME],
             provides: &[Policy::NAME],
             features: &["rbac"],
         }
     }
 
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
-        let pool = || {
-            platform
-                .get::<Storage>()
-                .and_then(|store| store.pool().cloned())
-                .ok_or_else(|| anyhow::anyhow!("RBAC requires PostgreSQL"))
-        };
-        let policy = match self {
-            Self::Roles => Policy::Roles,
-            Self::Hybrid => Policy::Hybrid(pool()?),
-            Self::Scoped => Policy::Scoped(pool()?),
-        };
-        platform.provide(Arc::new(policy));
+        let pool = platform
+            .get::<Storage>()
+            .and_then(|store| store.pool().cloned())
+            .ok_or_else(|| anyhow::anyhow!("RBAC requires PostgreSQL"))?;
+        platform.provide(Arc::new(Policy { pool }));
         Ok(())
     }
 
     fn migrations(&self) -> &'static [Migration] {
-        match self {
-            Self::Roles => &[],
-            _ => MIGRATIONS,
-        }
+        MIGRATIONS
     }
 
     fn routes(&self) -> Router<AppState> {
-        if *self == Self::Roles {
-            return Router::new();
-        }
         Router::new()
             .route("/rbac/policy", get(read_policy))
             .route("/rbac/roles/{role}", put(create_role))
@@ -161,7 +127,7 @@ impl Plugin for RbacPlugin {
     }
 
     fn openapi(&self) -> Option<utoipa::openapi::OpenApi> {
-        (*self != Self::Roles).then(Api::openapi)
+        Some(Api::openapi())
     }
 }
 
@@ -173,24 +139,26 @@ impl Plugin for RbacPlugin {
 struct Api;
 
 enum Access {
-    All,
-    None,
-    Assigned(Arc<Policy>),
+    Admin,
+    Assigned {
+        policy: Arc<Policy>,
+        limit: Option<HashSet<String>>,
+    },
 }
 
-fn access(state: &AppState, user: &AuthUser, action: &str) -> ApiResult<Access> {
+async fn access(state: &AppState, user: &AuthUser, action: &str) -> ApiResult<Access> {
     if user.uid().is_empty() || user.is_guest() {
         return Err(AppError::Unauthorized);
     }
-    if user.can(caps::ADMIN) {
-        return Ok(Access::All);
-    }
     let policy = policy(state)?;
-    match &*policy {
-        Policy::Roles | Policy::Hybrid(_) if user.can(action) => Ok(Access::All),
-        Policy::Roles => Ok(Access::None),
-        _ => Ok(Access::Assigned(policy)),
+    if user.can(caps::ADMIN) {
+        return Ok(Access::Admin);
     }
+    let limit = match state.get::<dyn ScopePolicy>() {
+        Some(guard) => guard.allowed_scopes(user, action).await?,
+        None => None,
+    };
+    Ok(Access::Assigned { policy, limit })
 }
 
 pub async fn authorize(
@@ -199,32 +167,78 @@ pub async fn authorize(
     action: &str,
     scope: &str,
 ) -> ApiResult<()> {
-    match access(state, user, action)? {
-        Access::All => Ok(()),
-        Access::None => Err(AppError::Forbidden),
-        Access::Assigned(policy) => {
-            let mut conn = policy.pool()?.get().await.map_err(internal)?;
-            if permits(&mut conn, user.uid(), action, scope)
-                .await
-                .map_err(internal)?
-            {
-                Ok(())
-            } else {
-                Err(AppError::Forbidden)
-            }
-        }
+    let Access::Assigned { policy, limit } = access(state, user, action).await? else {
+        return Ok(());
+    };
+    if limit.is_some_and(|scopes| !scopes.contains(scope)) {
+        return Err(AppError::Forbidden);
+    }
+    let mut conn = policy.pool.get().await.map_err(internal)?;
+    if permits(
+        &mut conn,
+        user.uid(),
+        action,
+        scope,
+        use_directory(state, action),
+    )
+    .await
+    .map_err(internal)?
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
+/// Service identities have only explicit local grants, never a user's role or directory entry.
+pub async fn authorize_service(
+    state: &AppState,
+    uid: &str,
+    action: &str,
+    scope: &str,
+) -> ApiResult<()> {
+    let policy = policy(state)?;
+    let mut conn = policy.pool.get().await.map_err(internal)?;
+    if permits(&mut conn, uid, action, scope, false)
+        .await
+        .map_err(internal)?
+    {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
     }
 }
 
 macro_rules! assigned {
-    () => {
-        "FROM (
-            SELECT role_name FROM asoc_rbac_user_roles WHERE uid = $1
-            UNION ALL
-            SELECT gr.role_name FROM asoc_rbac_memberships m
-                JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1
-        ) AS assigned JOIN asoc_rbac_permissions p USING (role_name) WHERE p.action = $2"
-    };
+    ($prefix:literal, $suffix:literal, $directory:expr) => {{
+        macro_rules! query {
+            ($extra:literal) => {
+                concat!(
+                    $prefix,
+                    "FROM (
+                        SELECT role_name FROM asoc_rbac_user_roles WHERE uid = $1
+                        UNION ALL
+                        SELECT gr.role_name FROM asoc_rbac_memberships m
+                            JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1",
+                    $extra,
+                    ") AS assigned JOIN asoc_rbac_permissions p USING (role_name) WHERE p.action = $2",
+                    $suffix
+                )
+            };
+        }
+        if $directory {
+            query!(
+                " UNION ALL SELECT gr.role_name FROM asoc_rbac_directory_memberships m
+                    JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1"
+            )
+        } else {
+            query!("")
+        }
+    }};
+}
+
+fn use_directory(state: &AppState, action: &str) -> bool {
+    action != caps::ADMIN && state.get::<directory::DirectorySource>().is_some()
 }
 
 /// Для списков: None разрешает все ресурсы, пустое множество не разрешает ни одного.
@@ -240,26 +254,35 @@ pub async fn allowed_scopes(
         scope: String,
     }
 
-    match access(state, user, action)? {
-        Access::All => Ok(None),
-        Access::None => Ok(Some(HashSet::new())),
-        Access::Assigned(policy) => {
-            let mut conn = policy.pool()?.get().await.map_err(internal)?;
-            let rows = sql_query(concat!("SELECT DISTINCT p.scope ", assigned!()))
-                .bind::<Text, _>(user.uid())
-                .bind::<Text, _>(action)
-                .load::<Scope>(&mut conn)
-                .await
-                .map_err(internal)?;
-            if rows.iter().any(|r| r.scope == "*") {
-                return Ok(None);
-            }
-            Ok(Some(rows.into_iter().map(|r| r.scope).collect()))
-        }
+    let Access::Assigned { policy, limit } = access(state, user, action).await? else {
+        return Ok(None);
+    };
+    if limit.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(limit);
     }
+    let mut conn = policy.pool.get().await.map_err(internal)?;
+    let rows = sql_query(assigned!(
+        "SELECT DISTINCT p.scope ",
+        "",
+        use_directory(state, action)
+    ))
+    .bind::<Text, _>(user.uid())
+    .bind::<Text, _>(action)
+    .load::<Scope>(&mut conn)
+    .await
+    .map_err(internal)?;
+    if rows.iter().any(|r| r.scope == "*") {
+        return Ok(limit);
+    }
+    Ok(Some(
+        rows.into_iter()
+            .map(|r| r.scope)
+            .filter(|scope| limit.as_ref().is_none_or(|scopes| scopes.contains(scope)))
+            .collect(),
+    ))
 }
 
-fn policy(state: &AppState) -> ApiResult<Arc<Policy>> {
+fn policy(state: &Platform) -> ApiResult<Arc<Policy>> {
     state
         .get::<Policy>()
         .ok_or_else(|| AppError::Internal("RBAC policy unavailable".into()))
@@ -270,6 +293,7 @@ async fn permits(
     uid: &str,
     action: &str,
     scope: &str,
+    directory: bool,
 ) -> QueryResult<bool> {
     #[derive(QueryableByName)]
     struct Decision {
@@ -277,10 +301,10 @@ async fn permits(
         allowed: bool,
     }
 
-    sql_query(concat!(
+    sql_query(assigned!(
         "SELECT EXISTS (SELECT 1 ",
-        assigned!(),
-        " AND p.scope IN ($3, '*')) AS allowed"
+        " AND p.scope IN ($3, '*')) AS allowed",
+        directory
     ))
     .bind::<Text, _>(uid)
     .bind::<Text, _>(action)
@@ -334,7 +358,7 @@ async fn create_role(
 ) -> ApiResult<StatusCode> {
     admin(&user)?;
     role_key(&role, user.model.as_deref())?;
-    let mut conn = policy(&state)?.pool()?.get().await.map_err(internal)?;
+    let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
     sql_query("INSERT INTO asoc_rbac_roles (name) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind::<Text, _>(role)
         .execute(&mut conn)
@@ -353,7 +377,7 @@ async fn create_group(
 ) -> ApiResult<StatusCode> {
     admin(&user)?;
     key("group", &group)?;
-    let mut conn = policy(&state)?.pool()?.get().await.map_err(internal)?;
+    let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
     sql_query("INSERT INTO asoc_rbac_groups (name) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind::<Text, _>(group)
         .execute(&mut conn)
@@ -413,7 +437,7 @@ async fn read_policy(
         #[diesel(sql_type = Array<Record<(Text, Text)>>)]
         group_roles: Vec<(String, String)>,
     }
-    let mut conn = policy(&state)?.pool()?.get().await.map_err(internal)?;
+    let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
     let row = sql_query(
         "SELECT ARRAY(SELECT name FROM asoc_rbac_roles ORDER BY name) AS roles,
                 ARRAY(SELECT name FROM asoc_rbac_groups ORDER BY name) AS groups,
@@ -453,17 +477,21 @@ async fn read_policy(
     }))
 }
 
+fn valid_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
 impl Grant {
     fn validate(&self, reserved: Option<&RoleModel>) -> ApiResult<()> {
         fn user_id(uid: &str) -> ApiResult<()> {
-            if uid.is_empty()
-                || uid.len() > 512
-                || uid.trim() != uid
-                || uid.chars().any(char::is_control)
-            {
-                return Err(AppError::BadRequest("Invalid user ID".into()));
+            if valid_identity(uid) {
+                Ok(())
+            } else {
+                Err(AppError::BadRequest("Invalid user ID".into()))
             }
-            Ok(())
         }
         match self {
             Self::Permission {
@@ -605,7 +633,7 @@ async fn update(
     admin(user)?;
     // Отзыв остаётся доступен, даже если проект добавил одноимённую роль.
     grant.validate(if allow { user.model.as_deref() } else { None })?;
-    let mut conn = policy(state)?.pool()?.get().await.map_err(internal)?;
+    let mut conn = policy(state)?.pool.get().await.map_err(internal)?;
     grant.apply(&mut conn, allow).await?;
     Ok(StatusCode::NO_CONTENT)
 }
