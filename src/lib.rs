@@ -21,7 +21,7 @@ use svod_kernel::{
     error::{ApiResult, AppError},
     migrations::Migration,
     platform::{Platform, Port},
-    plugin::{Plugin, PluginDep, PluginManifest},
+    plugin::{Plugin, PluginDep, PluginManifest, StaticPermissions},
     session::{CurrentUser, Session},
     storage::{PgPool, Storage, internal},
 };
@@ -31,6 +31,11 @@ mod directory;
 mod scope_policy;
 
 pub use directory::RbacDirectoryPlugin;
+use permissions::Catalog;
+pub use permissions::{
+    PermissionDefinition, PermissionInfo, PermissionOwner, PermissionSet, PermissionSnapshot,
+    PermissionSource, authorize_all,
+};
 pub use scope_policy::{ClearanceScopePolicy, ScopePolicy, ScopePolicyPlugin};
 
 pub struct RbacPlugin(());
@@ -98,7 +103,12 @@ impl Plugin for RbacPlugin {
             kernel: "0.4",
             deps: &[],
             default_enabled: true,
-            requires: &[Storage::NAME, <dyn Session>::NAME, RoleModel::NAME],
+            requires: &[
+                Storage::NAME,
+                <dyn Session>::NAME,
+                RoleModel::NAME,
+                StaticPermissions::NAME,
+            ],
             provides: &[Policy::NAME],
             features: &["rbac"],
         }
@@ -120,6 +130,8 @@ impl Plugin for RbacPlugin {
     fn routes(&self) -> Router<AppState> {
         Router::new()
             .route("/rbac/policy", get(read_policy))
+            .route("/rbac/permissions", get(permissions::permissions))
+            .route("/rbac/me/permissions", get(permissions::effective))
             .route("/rbac/roles/{role}", put(create_role))
             .route("/rbac/groups/{group}", put(create_group))
             .route("/rbac/grants", post(grant))
@@ -133,8 +145,16 @@ impl Plugin for RbacPlugin {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(read_policy, create_role, create_group, grant, revoke),
-    components(schemas(Grant, PolicyView))
+    paths(
+        read_policy,
+        permissions::permissions,
+        permissions::effective,
+        create_role,
+        create_group,
+        grant,
+        revoke
+    ),
+    components(schemas(Grant, PolicyView, PermissionInfo, PermissionOwner))
 )]
 struct Api;
 
@@ -167,22 +187,20 @@ pub async fn authorize(
     action: &str,
     scope: &str,
 ) -> ApiResult<()> {
-    let Access::Assigned { policy, limit } = access(state, user, action).await? else {
+    let access = access(state, user, action).await?;
+    if !Catalog::current(state)?.active(action, scope) {
+        return Err(AppError::Forbidden);
+    }
+    let Access::Assigned { policy, limit } = access else {
         return Ok(());
     };
     if limit.is_some_and(|scopes| !scopes.contains(scope)) {
         return Err(AppError::Forbidden);
     }
     let mut conn = policy.pool.get().await.map_err(internal)?;
-    if permits(
-        &mut conn,
-        user.uid(),
-        action,
-        scope,
-        use_directory(state, action),
-    )
-    .await
-    .map_err(internal)?
+    if permits(&mut conn, user.uid(), action, scope, use_directory(state))
+        .await
+        .map_err(internal)?
     {
         Ok(())
     } else {
@@ -198,6 +216,9 @@ pub async fn authorize_service(
     scope: &str,
 ) -> ApiResult<()> {
     let policy = policy(state)?;
+    if !valid_identity(uid) || !Catalog::current(state)?.active(action, scope) {
+        return Err(AppError::Forbidden);
+    }
     let mut conn = policy.pool.get().await.map_err(internal)?;
     if permits(&mut conn, uid, action, scope, false)
         .await
@@ -221,7 +242,7 @@ macro_rules! assigned {
                         SELECT gr.role_name FROM asoc_rbac_memberships m
                             JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1",
                     $extra,
-                    ") AS assigned JOIN asoc_rbac_permissions p USING (role_name) WHERE p.action = $2",
+                    ") AS assigned JOIN asoc_rbac_permissions p USING (role_name)",
                     $suffix
                 )
             };
@@ -237,8 +258,10 @@ macro_rules! assigned {
     }};
 }
 
-fn use_directory(state: &AppState, action: &str) -> bool {
-    action != caps::ADMIN && state.get::<directory::DirectorySource>().is_some()
+mod permissions;
+
+fn use_directory(state: &AppState) -> bool {
+    state.get::<directory::DirectorySource>().is_some()
 }
 
 /// Для списков: None разрешает все ресурсы, пустое множество не разрешает ни одного.
@@ -254,8 +277,17 @@ pub async fn allowed_scopes(
         scope: String,
     }
 
-    let Access::Assigned { policy, limit } = access(state, user, action).await? else {
-        return Ok(None);
+    let access = access(state, user, action).await?;
+    let active = Catalog::current(state)?.scopes(action);
+    let Access::Assigned { policy, limit } = access else {
+        return Ok(active);
+    };
+    let limit = match (active, limit) {
+        (Some(mut active), Some(limit)) => {
+            active.retain(|scope| limit.contains(scope));
+            Some(active)
+        }
+        (active, limit) => active.or(limit),
     };
     if limit.as_ref().is_some_and(HashSet::is_empty) {
         return Ok(limit);
@@ -263,8 +295,8 @@ pub async fn allowed_scopes(
     let mut conn = policy.pool.get().await.map_err(internal)?;
     let rows = sql_query(assigned!(
         "SELECT DISTINCT p.scope ",
-        "",
-        use_directory(state, action)
+        " WHERE p.action = $2",
+        use_directory(state)
     ))
     .bind::<Text, _>(user.uid())
     .bind::<Text, _>(action)
@@ -303,7 +335,7 @@ async fn permits(
 
     sql_query(assigned!(
         "SELECT EXISTS (SELECT 1 ",
-        " AND p.scope IN ($3, '*')) AS allowed",
+        " WHERE p.action = $2 AND p.scope IN ($3, '*')) AS allowed",
         directory
     ))
     .bind::<Text, _>(uid)
@@ -633,6 +665,14 @@ async fn update(
     admin(user)?;
     // Отзыв остаётся доступен, даже если проект добавил одноимённую роль.
     grant.validate(if allow { user.model.as_deref() } else { None })?;
+    if allow
+        && let Grant::Permission { action, scope, .. } = grant
+        && !Catalog::current(state)?.grantable(action, scope)
+    {
+        return Err(AppError::BadRequest(
+            "Unknown or inactive permission for this scope".into(),
+        ));
+    }
     let mut conn = policy(state)?.pool.get().await.map_err(internal)?;
     grant.apply(&mut conn, allow).await?;
     Ok(StatusCode::NO_CONTENT)
