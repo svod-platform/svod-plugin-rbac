@@ -22,6 +22,15 @@ fn register_actions(platform: &mut Platform) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn service_actor_has_no_login_capabilities() {
+    let actor = service_actor("worker");
+    assert_eq!(actor.uid(), "plugin:worker");
+    assert!(!actor.is_guest());
+    assert!(!actor.can(caps::ADMIN));
+    assert_eq!(actor.clearance(), 0);
+}
+
 fn actor(uid: &str, role: &str) -> AuthUser {
     AuthUser {
         uid: uid.into(),
@@ -108,23 +117,21 @@ async fn guest_and_empty_uid_are_denied_before_policy_lookup() {
 }
 
 async fn test_pool() -> anyhow::Result<PgPool> {
-    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("Укажите SVOD_TEST_DATABASE_URL")?;
+    let url = std::env::var("SVOD_TEST_DATABASE_URL").context("Set SVOD_TEST_DATABASE_URL")?;
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
     let pool = PgPool::builder(manager).max_size(1).build()?;
     {
         let mut conn = pool.get().await?;
-        conn.batch_execute(
-            &MIGRATIONS[0]
-                .sql
-                .replace("CREATE TABLE", "CREATE TEMP TABLE"),
-        )
-        .await?;
+        for migration in MIGRATIONS {
+            conn.batch_execute(&migration.sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+                .await?;
+        }
     }
     Ok(pool)
 }
 
 #[tokio::test]
-#[ignore = "требуется SVOD_TEST_DATABASE_URL, используются временные таблицы"]
+#[ignore = "SVOD_TEST_DATABASE_URL is required; temporary tables are used"]
 async fn direct_and_group_grants_match_scope_and_revoke_independently() -> anyhow::Result<()> {
     let pool = test_pool().await?;
     let mut platform = Platform::new();
@@ -299,9 +306,9 @@ async fn directory_route_is_absent_from_base_contract_and_requires_core() -> any
     let path = "/api/v1/rbac/directory/refresh";
     let base = RbacPlugin::core()
         .openapi()
-        .context("Нет OpenAPI основного RBAC")?;
+        .context("No core RBAC OpenAPI")?;
     let extension = RbacDirectoryPlugin::file("unused.json", HashMap::new())?;
-    let extra = extension.openapi().context("Нет OpenAPI каталога RBAC")?;
+    let extra = extension.openapi().context("No RBAC catalog OpenAPI")?;
     assert!(!base.paths.paths.contains_key(path));
     assert!(extra.paths.paths.contains_key(path));
     assert!(extension.provide_ports(&mut Platform::new()).await.is_err());
@@ -335,7 +342,7 @@ impl Drop for SnapshotFile {
 }
 
 #[tokio::test]
-#[ignore = "требуется SVOD_TEST_DATABASE_URL, используются временные таблицы"]
+#[ignore = "SVOD_TEST_DATABASE_URL is required; temporary tables are used"]
 async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> anyhow::Result<()> {
     let file = SnapshotFile::new()?;
     file.write(
@@ -352,14 +359,12 @@ async fn directory_refresh_is_atomic_and_never_mutates_manual_memberships() -> a
     let pool = test_pool().await?;
     {
         let mut conn = pool.get().await?;
+        for migration in directory.migrations() {
+            conn.batch_execute(&migration.sql.replace("CREATE TABLE", "CREATE TEMP TABLE"))
+                .await?;
+        }
         conn.batch_execute(
-            &directory.migrations()[0]
-                .sql
-                .replace("CREATE TABLE", "CREATE TEMP TABLE"),
-        )
-        .await?;
-        conn.batch_execute(
-            "ALTER TABLE asoc_rbac_directory_memberships ADD CHECK (uid <> 'blocked')",
+            "ALTER TABLE svod_rbac_directory_memberships ADD CHECK (uid <> 'blocked')",
         )
         .await?;
     }

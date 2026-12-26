@@ -25,7 +25,7 @@ use utoipa::OpenApi;
 
 use super::{Policy, RBAC_DEP, admin, key, policy, valid_identity};
 
-/// Загружает членство в группах из локального снимка каталога. Подключается после `RbacPlugin::core()`.
+/// Loads group membership from the local catalog snapshot. Connects after `RbacPlugin::core()`.
 pub struct RbacDirectoryPlugin(Arc<DirectorySource>);
 
 pub(super) struct DirectorySource {
@@ -35,19 +35,22 @@ pub(super) struct DirectorySource {
 
 svod_kernel::port!(DirectorySource, "RbacDirectorySource");
 
-const MIGRATIONS: &[Migration] = &[Migration::new(
-    "0001_directory",
-    include_str!("../migrations/directory.sql"),
-)];
+const MIGRATIONS: &[Migration] = &[
+    Migration::new(
+        "0001_directory",
+        include_str!("../migrations/directory.sql"),
+    ),
+    Migration::new(
+        "0002_svod_names",
+        "ALTER TABLE asoc_rbac_directory_memberships RENAME TO svod_rbac_directory_memberships;",
+    ),
+];
 
 impl RbacDirectoryPlugin {
-    /// `groups` связывает стабильные идентификаторы групп каталога с именами локальных групп RBAC.
+    /// `groups` maps stable catalog group IDs to local RBAC group names.
     pub fn file(path: impl Into<PathBuf>, groups: HashMap<String, String>) -> anyhow::Result<Self> {
         for (external, local) in &groups {
-            ensure!(
-                valid_identity(external),
-                "Некорректный идентификатор группы каталога"
-            );
+            ensure!(valid_identity(external), "Invalid catalog group ID");
             key("group", local)?;
         }
         Ok(Self(Arc::new(DirectorySource {
@@ -62,7 +65,7 @@ impl Plugin for RbacDirectoryPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "rbac-directory",
-            name: "Синхронизация групп каталога RBAC",
+            name: "RBAC catalog group synchronization",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: &[RBAC_DEP],
@@ -76,7 +79,7 @@ impl Plugin for RbacDirectoryPlugin {
     async fn provide_ports(&self, platform: &mut Platform) -> anyhow::Result<()> {
         let base = platform
             .get::<Policy>()
-            .context("Подключите RBAC перед расширением каталога")?;
+            .context("Connect RBAC before expanding the catalog")?;
         self.0.refresh(&base.pool).await?;
         platform.provide(self.0.clone());
         Ok(())
@@ -112,12 +115,12 @@ impl DirectorySource {
     async fn refresh(&self, pool: &PgPool) -> anyhow::Result<()> {
         let bytes = tokio::fs::read(&self.path).await.with_context(|| {
             format!(
-                "Не удалось прочитать снимок каталога RBAC: {}",
+                "Failed to read RBAC catalog snapshot: {}",
                 self.path.display()
             )
         })?;
         let snapshot: Snapshot =
-            serde_json::from_slice(&bytes).context("Некорректный JSON снимка каталога RBAC")?;
+            serde_json::from_slice(&bytes).context("Invalid RBAC catalog snapshot JSON")?;
         drop(bytes);
         let mut seen = HashSet::with_capacity(snapshot.users.len());
         let mut uids = Vec::new();
@@ -125,16 +128,16 @@ impl DirectorySource {
         for user in &snapshot.users {
             ensure!(
                 valid_identity(&user.uid),
-                "Некорректный UID в снимке каталога RBAC"
+                "Invalid UID in RBAC catalog snapshot"
             );
             ensure!(
                 seen.insert(&user.uid),
-                "Повторяющийся UID в снимке каталога RBAC"
+                "Duplicate UID in RBAC catalog snapshot"
             );
             for group in &user.groups {
                 ensure!(
                     valid_identity(group),
-                    "Некорректная группа в снимке каталога RBAC"
+                    "Invalid group in RBAC catalog snapshot"
                 );
                 if let Some(local) = self.groups.get(group) {
                     uids.push(user.uid.as_str());
@@ -145,15 +148,15 @@ impl DirectorySource {
         drop(seen);
         let mut conn = pool.get().await?;
         conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-            sql_query("LOCK TABLE asoc_rbac_directory_memberships IN SHARE ROW EXCLUSIVE MODE")
+            sql_query("LOCK TABLE svod_rbac_directory_memberships IN SHARE ROW EXCLUSIVE MODE")
                 .execute(conn)
                 .await?;
-            sql_query("DELETE FROM asoc_rbac_directory_memberships")
+            sql_query("DELETE FROM svod_rbac_directory_memberships")
                 .execute(conn)
                 .await?;
             if !uids.is_empty() {
                 sql_query(
-                    "INSERT INTO asoc_rbac_directory_memberships (uid, group_name)
+                    "INSERT INTO svod_rbac_directory_memberships (uid, group_name)
                      SELECT * FROM unnest($1::text[], $2::text[]) ON CONFLICT DO NOTHING",
                 )
                 .bind::<Array<Text>, _>(&uids)
@@ -173,8 +176,8 @@ impl DirectorySource {
 struct Api;
 
 #[utoipa::path(post, path = "/api/v1/rbac/directory/refresh", tag = "RBAC",
-    responses((status = 204, description = "Снимок каталога применён"),
-        (status = 401), (status = 403), (status = 500, description = "Снимок не обновлён")))]
+    responses((status = 204, description = "Catalog snapshot applied"),
+        (status = 401), (status = 403), (status = 500, description = "Snapshot not updated")))]
 pub(super) async fn refresh(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,

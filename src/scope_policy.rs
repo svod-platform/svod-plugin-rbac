@@ -12,8 +12,8 @@ use svod_kernel::{
 
 use super::{Policy, RBAC_DEP, key};
 
-/// Дополнительный фильтр областей: `None` не добавляет ограничений, `Some` содержит точные идентификаторы.
-/// Фильтр не добавляет разрешений и не применяется к администраторам продукта.
+/// Additional scope filter: `None` adds no restrictions; `Some` contains exact IDs. The filter does
+/// not grant permissions and does not apply to product admins.
 #[async_trait::async_trait]
 pub trait ScopePolicy: Send + Sync + 'static {
     async fn allowed_scopes(
@@ -38,7 +38,7 @@ impl Plugin for ScopePolicyPlugin {
     fn manifest(&self) -> PluginManifest {
         PluginManifest {
             id: "rbac-scope-policy",
-            name: "Дополнительная политика областей RBAC",
+            name: "Additional RBAC scope policy",
             version: env!("CARGO_PKG_VERSION"),
             kernel: "0.4",
             deps: &[RBAC_DEP],
@@ -59,8 +59,8 @@ impl Plugin for ScopePolicyPlugin {
     }
 }
 
-/// Порог допуска на ресурс: `действие -> идентификатор ресурса -> минимальный clearance`.
-/// Для заданного действия ресурс вне таблицы запрещён.
+/// Resource access threshold: `action -> resource ID -> minimum clearance`. For a given action,
+/// resources not in the table are denied.
 pub struct ClearanceScopePolicy(HashMap<String, HashMap<String, u8>>);
 
 impl ClearanceScopePolicy {

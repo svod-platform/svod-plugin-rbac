@@ -1,38 +1,38 @@
 # svod-plugin-rbac
 
-Проверка разрешений на действие в области конкретного ресурса.
+Check permissions for an action on a specific resource.
 
-Добавьте `Box::new(RbacPlugin::core())` в `Product::plugins()`. Нужны PostgreSQL, `Session` и `RoleModel` продукта.
+Add `Box::new(RbacPlugin::core())` to `Product::plugins()`. PostgreSQL, `Session`, and the application's `RoleModel` are required.
 
-Статический модуль объявляет действия в реализации `Plugin`:
+The static module declares actions in its `Plugin` implementation:
 
 ```rust
 fn permissions(&self) -> &'static [svod_kernel::plugin::Permission] {
     use svod_kernel::plugin::Permission;
-    const ACTIONS: &[Permission] = &[Permission::new("reports.read", "Читать отчёты")];
+    const ACTIONS: &[Permission] = &[Permission::new("reports.read", "Read reports")];
     ACTIONS
 }
 ```
 
-В обработчике вызовите `svod_plugin_rbac::authorize(&state, &user, "reports.read", &report_id).await?`. Один ключ принадлежит одному модулю. `admin` зарезервирован моделью продукта, `integrations.` выделен динамическим пакетам. Без PluginHost доступны только права включённых статических модулей.
+In the handler, call `svod_plugin_rbac::authorize(&state, &user, "reports.read", &report_id).await?`. Each key belongs to one module. `admin` is reserved for the application model; `integrations.` is reserved for dynamic packages. Without PluginHost, only permissions from enabled static modules are available.
 
-`GET /rbac/permissions` возвращает администратору каталог ключей. Пользователь получает карту своих прав через `GET /rbac/me/permissions?scope=<id>`. Неизвестный или отключённый ключ нельзя назначить, но старое назначение можно отозвать. Ключи и права на ресурсы проверяются отдельно: для подключения с `scope = "demo"` разрешение на `other` не подходит. `*` охватывает только те подключения, где ключ активен.
+`GET /rbac/permissions` returns the key catalog to an administrator. A user gets a map of their permissions via `GET /rbac/me/permissions?scope=<id>`. An unknown or disabled key cannot be assigned, but an existing assignment can be revoked. Keys and resource permissions are checked separately: for a connection with `scope = "demo"`, permission for `other` does not apply. `*` covers only connections where the key is active.
 
-`authorize` проверяет назначения в PostgreSQL: роль назначают пользователю по стабильному UID или группе, а разрешение роли задают на конкретный ресурс либо на `*`. Без назначения `authorize` возвращает `Forbidden`, а `allowed_scopes` возвращает пустое множество. Без зарегистрированного RBAC обе проверки возвращают ошибку.
+`authorize` checks assignments in PostgreSQL: a role is assigned to a user by stable UID or group, and a role's permission is set for a specific resource or for `*`. Without an assignment, `authorize` returns `Forbidden`, while `allowed_scopes` returns an empty set. Without registered RBAC, both checks return an error.
 
-Гость и пользователь без UID не получают доступ. При подключённом RBAC возможность `admin` даёт администратору продукта полный доступ. Остальные возможности `RoleModel` не заменяют назначения RBAC. `AuthUser::can` и `clearance` по-прежнему проверяют модель продукта, а не назначения. Для сервисных UID `authorize_service` учитывает только явные локальные назначения без прав ролей продукта и групп каталога.
+A guest and a user without a UID are denied access. With RBAC connected, the `admin` capability grants the application administrator full access. The other `RoleModel` capabilities do not replace RBAC assignments. `AuthUser::can` and `clearance` still check the application model, not assignments. For service UIDs, `authorize_service` considers only explicit local assignments, excluding application role permissions and directory groups.
 
-Перед переходом с проверки возможностей продукта выдайте недостающие назначения и проверьте доступ по стабильным UID. Существующие назначения сохраняются; менять роли продукта и перевыпускать токены не нужно.
+Before switching from product capability checks, grant the missing permissions and verify access using stable UIDs. Existing grants are preserved; there is no need to change product roles or reissue tokens.
 
-Администратор читает текущие роли, группы и назначения одним запросом `GET /rbac/policy`. Каждая запись `grants` подходит для `POST /rbac/revocations`. Встроенные роли продукта в этот список не входят.
+The administrator reads the current roles, groups, and grants in a single request, `GET /rbac/policy`. Each `grants` entry can be used with `POST /rbac/revocations`. Built-in product roles are not included in this list.
 
-## Расширения
+## Extensions
 
-Расширения регистрируются отдельно после `RbacPlugin::core()`.
+Register extensions separately after `RbacPlugin::core()`.
 
-### Снимок групп каталога
+### Directory group snapshot
 
-Передайте `RbacDirectoryPlugin` путь к файлу и соответствие идентификаторов групп каталога локальным группам RBAC:
+Pass `RbacDirectoryPlugin` a file path and a mapping from directory group identifiers to local RBAC groups:
 
 ```rust
 let directory = RbacDirectoryPlugin::file(
@@ -52,15 +52,15 @@ let plugins: Vec<Box<dyn svod_kernel::plugin::Plugin>> =
 }
 ```
 
-Используйте `AuthUser::uid()`, а не логин: он должен указывать на ту же учётную запись после переименования. Несопоставленные группы игнорируются. Членство из каталога даёт доступ только после того, как администратор назначит локальной группе роль с нужными разрешениями. Расширение не создаёт роли, не меняет возможности продукта и не выдаёт `admin`.
+Use `AuthUser::uid()`, not the login: it must refer to the same account after a rename. Unmapped groups are ignored. Directory membership grants access only after an administrator assigns the local group a role with the required permissions. The extension does not create roles, change product capabilities, or grant `admin`.
 
-Файл читается на старте и по запросу администратора `POST /api/v1/rbac/directory/refresh` без тела. Публикуйте полный снимок атомарной заменой файла. Удалите пользователя из снимка, уберите группу из его списка или передайте `{"users":[]}`, чтобы отозвать соответствующее членство из каталога. Обновление применяется целиком: при ошибке остаётся предыдущий снимок, а на старте ошибка останавливает запуск. Если несколько экземпляров приложения используют одну БД, передавайте им один и тот же снимок и сопоставление групп.
+The file is read at startup and on the administrator's request, `POST /api/v1/rbac/directory/refresh`, with no body. Publish a complete snapshot by atomically replacing the file. Remove a user from the snapshot, remove a group from their list, or provide `{"users":[]}` to revoke the corresponding directory membership. Updates are applied as a whole: if an error occurs, the previous snapshot remains in effect; at startup, an error stops the launch. If multiple application instances use one database, provide them with the same snapshot and group mapping.
 
-Ручные назначения хранятся отдельно. Их можно отозвать через `POST /rbac/revocations`, но это не изменит снимок каталога. `GET /rbac/policy` по-прежнему возвращает только назначения, которыми управляет RBAC API. Без расширения сохранённый снимок не участвует в проверках, а маршрут обновления отсутствует в API и OpenAPI работающего сервера.
+Manual grants are stored separately. They can be revoked using `POST /rbac/revocations`, but this does not change the directory snapshot. `GET /rbac/policy` still returns only grants managed by the RBAC API. Without the extension, the saved snapshot is not used for checks, and the refresh route is absent from the running server's API and OpenAPI.
 
-### Дополнительная политика ресурсов
+### Additional resource policy
 
-Зарегистрируйте `ScopePolicyPlugin` с реализацией `ScopePolicy`. Встроенная `ClearanceScopePolicy` задаёт минимальный `clearance` пользователя по идентификатору ресурса и действию:
+Register `ScopePolicyPlugin` with a `ScopePolicy` implementation. The built-in `ClearanceScopePolicy` sets a user's minimum `clearance` by resource identifier and action:
 
 ```rust
 let clearance = ClearanceScopePolicy::new(
@@ -69,18 +69,18 @@ let clearance = ClearanceScopePolicy::new(
 let plugin = ScopePolicyPlugin::new(clearance);
 ```
 
-Пользователь всё равно должен получить право на действие в RBAC. Для `queries.execute` в примере разрешён только `dataset-a`, и только с допуском не ниже 2. Остальные действия не ограничиваются этой политикой. `authorize` и `allowed_scopes` учитывают один фильтр; `None` от реализации фильтра оставляет решение RBAC без изменений, а пустое множество запрещает любые ресурсы для действия. Администратор продукта сохраняет полный доступ. Расширение не добавляет HTTP-маршрутов.
+The user must still have RBAC permission for the action. In the example, `queries.execute` is allowed only for `dataset-a`, and only with a clearance of at least 2. This policy does not restrict other actions. `authorize` and `allowed_scopes` apply the same filter; `None` from the filter implementation leaves the RBAC decision unchanged, while an empty set denies all resources for the action. The product administrator retains full access. The extension adds no HTTP routes.
 
-## Сборка
+## Build
 
-Rust stable, редакция 2024. Положите `svod-kernel` версии 0.4 в соседний каталог `../svod-kernel`.
+Rust stable, edition 2024. Place version 0.4 of `svod-kernel` in the sibling directory `../svod-kernel`.
 
 ```sh
 cargo test --locked
 SVOD_TEST_DATABASE_URL=postgres://localhost/svod_test cargo test --locked -- --ignored
 ```
 
-Подключение в продукте из соседнего каталога:
+Dependency in the application from the sibling directory:
 
 ```toml
 svod-plugin-rbac = { version = "0.1", path = "../svod-plugin-rbac" }

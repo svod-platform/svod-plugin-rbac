@@ -41,7 +41,7 @@ pub use scope_policy::{ClearanceScopePolicy, ScopePolicy, ScopePolicyPlugin};
 pub struct RbacPlugin(());
 
 impl RbacPlugin {
-    /// Проверки и управление назначениями на ресурсы без дополнительных расширений.
+    /// Resource assignment checks and management without additional extensions.
     pub const fn core() -> Self {
         Self(())
     }
@@ -58,31 +58,34 @@ const RBAC_DEP: PluginDep = PluginDep {
     version: env!("CARGO_PKG_VERSION"),
 };
 
-const MIGRATIONS: &[Migration] = &[Migration::new(
-    "0001_initial",
-    include_str!("../migrations/initial.sql"),
-)];
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("0001_initial", include_str!("../migrations/initial.sql")),
+    Migration::new(
+        "0002_svod_names",
+        include_str!("../migrations/svod_names.sql"),
+    ),
+];
 
 pub fn role_model() -> RoleModel {
     RoleModel {
         roles: vec![
             RoleDef {
                 id: "anonymous",
-                label_ru: "Гость",
+                label_ru: "Guest",
                 label_en: "Anonymous",
                 caps: &[],
                 clearance: 0,
             },
             RoleDef {
                 id: "member",
-                label_ru: "Участник",
+                label_ru: "Member",
                 label_en: "Member",
                 caps: &[],
                 clearance: 1,
             },
             RoleDef {
                 id: "admin",
-                label_ru: "Администратор",
+                label_ru: "Administrator",
                 label_en: "Administrator",
                 caps: &[caps::ADMIN],
                 clearance: u8::MAX,
@@ -198,13 +201,35 @@ pub async fn authorize(
         return Err(AppError::Forbidden);
     }
     let mut conn = policy.pool.get().await.map_err(internal)?;
-    if permits(&mut conn, user.uid(), action, scope, use_directory(state))
-        .await
-        .map_err(internal)?
+    if permits(
+        &mut conn,
+        user.uid(),
+        action,
+        scope,
+        use_directory(state, user),
+    )
+    .await
+    .map_err(internal)?
     {
         Ok(())
     } else {
         Err(AppError::Forbidden)
+    }
+}
+
+/// This subject exists only inside the host; it has no login, directory roles or capabilities.
+pub fn service_actor(instance: impl std::fmt::Display) -> AuthUser {
+    let uid = format!("plugin:{instance}");
+    AuthUser {
+        sub: uid.clone(),
+        name: uid.clone(),
+        uid,
+        role: svod_kernel::domain::access::Role::new("service"),
+        model: Some(Arc::new(RoleModel {
+            roles: vec![],
+            anonymous: "anonymous",
+            default: "service",
+        })),
     }
 }
 
@@ -237,20 +262,20 @@ macro_rules! assigned {
                 concat!(
                     $prefix,
                     "FROM (
-                        SELECT role_name FROM asoc_rbac_user_roles WHERE uid = $1
+                        SELECT role_name FROM svod_rbac_user_roles WHERE uid = $1
                         UNION ALL
-                        SELECT gr.role_name FROM asoc_rbac_memberships m
-                            JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1",
+                        SELECT gr.role_name FROM svod_rbac_memberships m
+                            JOIN svod_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1",
                     $extra,
-                    ") AS assigned JOIN asoc_rbac_permissions p USING (role_name)",
+                    ") AS assigned JOIN svod_rbac_permissions p USING (role_name)",
                     $suffix
                 )
             };
         }
         if $directory {
             query!(
-                " UNION ALL SELECT gr.role_name FROM asoc_rbac_directory_memberships m
-                    JOIN asoc_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1"
+                " UNION ALL SELECT gr.role_name FROM svod_rbac_directory_memberships m
+                    JOIN svod_rbac_group_roles gr ON gr.group_name = m.group_name WHERE m.uid = $1"
             )
         } else {
             query!("")
@@ -260,12 +285,40 @@ macro_rules! assigned {
 
 mod permissions;
 
-fn use_directory(state: &AppState) -> bool {
-    state.get::<directory::DirectorySource>().is_some()
+fn use_directory(state: &AppState, user: &AuthUser) -> bool {
+    !user.uid().starts_with("plugin:") && state.get::<directory::DirectorySource>().is_some()
 }
 
-/// Для списков: None разрешает все ресурсы, пустое множество не разрешает ни одного.
-/// Перед выполнением запроса вызывайте `authorize` заново.
+/// Actual memberships only. Administrator privileges do not imply membership of private groups.
+pub async fn groups(
+    state: &AppState,
+    user: &AuthUser,
+) -> ApiResult<std::collections::BTreeSet<String>> {
+    if user.is_guest() || user.uid().is_empty() {
+        return Err(AppError::Unauthorized);
+    }
+    #[derive(QueryableByName)]
+    struct Membership {
+        #[diesel(sql_type = Text)]
+        group_name: String,
+    }
+    let source = if use_directory(state, user) {
+        "SELECT group_name FROM svod_rbac_memberships WHERE uid=$1
+         UNION ALL SELECT group_name FROM svod_rbac_directory_memberships WHERE uid=$1"
+    } else {
+        "SELECT group_name FROM svod_rbac_memberships WHERE uid=$1"
+    };
+    let mut db = policy(state)?.pool.get().await.map_err(internal)?;
+    let rows = sql_query(source)
+        .bind::<Text, _>(user.uid())
+        .load::<Membership>(&mut db)
+        .await
+        .map_err(internal)?;
+    Ok(rows.into_iter().map(|row| row.group_name).collect())
+}
+
+/// For lists: None permits all resources; an empty set permits none. Call `authorize` again before
+/// executing the request.
 pub async fn allowed_scopes(
     state: &AppState,
     user: &AuthUser,
@@ -296,7 +349,7 @@ pub async fn allowed_scopes(
     let rows = sql_query(assigned!(
         "SELECT DISTINCT p.scope ",
         " WHERE p.action = $2",
-        use_directory(state)
+        use_directory(state, user)
     ))
     .bind::<Text, _>(user.uid())
     .bind::<Text, _>(action)
@@ -391,7 +444,7 @@ async fn create_role(
     admin(&user)?;
     role_key(&role, user.model.as_deref())?;
     let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
-    sql_query("INSERT INTO asoc_rbac_roles (name) VALUES ($1) ON CONFLICT DO NOTHING")
+    sql_query("INSERT INTO svod_rbac_roles (name) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind::<Text, _>(role)
         .execute(&mut conn)
         .await
@@ -410,7 +463,7 @@ async fn create_group(
     admin(&user)?;
     key("group", &group)?;
     let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
-    sql_query("INSERT INTO asoc_rbac_groups (name) VALUES ($1) ON CONFLICT DO NOTHING")
+    sql_query("INSERT INTO svod_rbac_groups (name) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind::<Text, _>(group)
         .execute(&mut conn)
         .await
@@ -471,12 +524,12 @@ async fn read_policy(
     }
     let mut conn = policy(&state)?.pool.get().await.map_err(internal)?;
     let row = sql_query(
-        "SELECT ARRAY(SELECT name FROM asoc_rbac_roles ORDER BY name) AS roles,
-                ARRAY(SELECT name FROM asoc_rbac_groups ORDER BY name) AS groups,
-                ARRAY(SELECT ROW(role_name,action,scope) FROM asoc_rbac_permissions ORDER BY role_name,action,scope) AS permissions,
-                ARRAY(SELECT ROW(uid,group_name) FROM asoc_rbac_memberships ORDER BY uid,group_name) AS memberships,
-                ARRAY(SELECT ROW(uid,role_name) FROM asoc_rbac_user_roles ORDER BY uid,role_name) AS users,
-                ARRAY(SELECT ROW(group_name,role_name) FROM asoc_rbac_group_roles ORDER BY group_name,role_name) AS group_roles",
+        "SELECT ARRAY(SELECT name FROM svod_rbac_roles ORDER BY name) AS roles,
+                ARRAY(SELECT name FROM svod_rbac_groups ORDER BY name) AS groups,
+                ARRAY(SELECT ROW(role_name,action,scope) FROM svod_rbac_permissions ORDER BY role_name,action,scope) AS permissions,
+                ARRAY(SELECT ROW(uid,group_name) FROM svod_rbac_memberships ORDER BY uid,group_name) AS memberships,
+                ARRAY(SELECT ROW(uid,role_name) FROM svod_rbac_user_roles ORDER BY uid,role_name) AS users,
+                ARRAY(SELECT ROW(group_name,role_name) FROM svod_rbac_group_roles ORDER BY group_name,role_name) AS group_roles",
     ).get_result::<PolicyRow>(&mut conn).await.map_err(internal)?;
     let grants = row
         .permissions
@@ -563,7 +616,7 @@ impl Grant {
                 },
                 true,
             ) => (
-                "INSERT INTO asoc_rbac_permissions (role_name, action, scope) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                "INSERT INTO svod_rbac_permissions (role_name, action, scope) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
                 role,
                 action,
                 Some(scope),
@@ -576,43 +629,43 @@ impl Grant {
                 },
                 false,
             ) => (
-                "DELETE FROM asoc_rbac_permissions WHERE role_name = $1 AND action = $2 AND scope = $3",
+                "DELETE FROM svod_rbac_permissions WHERE role_name = $1 AND action = $2 AND scope = $3",
                 role,
                 action,
                 Some(scope),
             ),
             (Self::UserRole { uid, role }, true) => (
-                "INSERT INTO asoc_rbac_user_roles (uid, role_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO svod_rbac_user_roles (uid, role_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                 uid,
                 role,
                 None,
             ),
             (Self::UserRole { uid, role }, false) => (
-                "DELETE FROM asoc_rbac_user_roles WHERE uid = $1 AND role_name = $2",
+                "DELETE FROM svod_rbac_user_roles WHERE uid = $1 AND role_name = $2",
                 uid,
                 role,
                 None,
             ),
             (Self::GroupRole { group, role }, true) => (
-                "INSERT INTO asoc_rbac_group_roles (group_name, role_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO svod_rbac_group_roles (group_name, role_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                 group,
                 role,
                 None,
             ),
             (Self::GroupRole { group, role }, false) => (
-                "DELETE FROM asoc_rbac_group_roles WHERE group_name = $1 AND role_name = $2",
+                "DELETE FROM svod_rbac_group_roles WHERE group_name = $1 AND role_name = $2",
                 group,
                 role,
                 None,
             ),
             (Self::Membership { uid, group }, true) => (
-                "INSERT INTO asoc_rbac_memberships (uid, group_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO svod_rbac_memberships (uid, group_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                 uid,
                 group,
                 None,
             ),
             (Self::Membership { uid, group }, false) => (
-                "DELETE FROM asoc_rbac_memberships WHERE uid = $1 AND group_name = $2",
+                "DELETE FROM svod_rbac_memberships WHERE uid = $1 AND group_name = $2",
                 uid,
                 group,
                 None,
@@ -663,7 +716,7 @@ async fn update(
     allow: bool,
 ) -> ApiResult<StatusCode> {
     admin(user)?;
-    // Отзыв остаётся доступен, даже если проект добавил одноимённую роль.
+    // Revocation remains available even if the application adds a role with the same name.
     grant.validate(if allow { user.model.as_deref() } else { None })?;
     if allow
         && let Grant::Permission { action, scope, .. } = grant
