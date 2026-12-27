@@ -85,3 +85,9 @@ Dependency in the application from the sibling directory:
 ```toml
 svod-plugin-rbac = { version = "0.1", path = "../svod-plugin-rbac" }
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
