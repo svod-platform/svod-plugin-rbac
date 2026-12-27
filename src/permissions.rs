@@ -132,7 +132,7 @@ impl PermissionSet {
         let rows = sql_query(assigned!(
             "SELECT DISTINCT p.action, p.scope ",
             "",
-            use_directory(state)
+            use_directory(state, user)
         ))
         .bind::<Text, _>(user.uid())
         .load::<Row>(&mut policy.pool.get().await.map_err(internal)?)
@@ -158,6 +158,21 @@ impl PermissionSet {
         Ok(Self {
             catalog,
             grants: Some(grants),
+        })
+    }
+
+    /// Stable input for access-scoped cache keys, after directory and scope restrictions.
+    /// `None` represents an administrator, not an account with no grants.
+    pub fn effective_grants(&self) -> Option<BTreeMap<&str, Vec<&str>>> {
+        self.grants.as_ref().map(|grants| {
+            grants
+                .iter()
+                .map(|(action, scopes)| {
+                    let mut scopes: Vec<_> = scopes.iter().map(String::as_str).collect();
+                    scopes.sort_unstable();
+                    (action.as_str(), scopes)
+                })
+                .collect()
         })
     }
 
@@ -225,11 +240,17 @@ pub(super) async fn permissions(
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
+    #[param(min_length = 1, max_length = 128, pattern = "^[A-Za-z0-9_.-]+$")]
     scope: String,
 }
 
 #[utoipa::path(get, path="/api/v1/rbac/me/permissions", tag="RBAC", params(Target),
-    responses((status=200,body=BTreeMap<String,bool>),(status=400),(status=401)))]
+    responses(
+        (status=200,body=BTreeMap<String,bool>),
+        (status=400,description="Invalid or missing scope",
+            content((String="text/plain"),(svod_kernel::error::ErrorBody="application/json"))),
+        (status=401)
+    ))]
 pub(super) async fn effective(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
